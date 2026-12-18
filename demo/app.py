@@ -32,7 +32,7 @@ import numpy as np
 from PIL import Image, ImageDraw, ImageFont
 
 try:
-    from wevisone_vl.engine import DEFAULT_MODEL_ID, InferenceResult
+    from wevisone_vl.engine import DEFAULT_MODEL_ID, InferenceResult, release_cuda_cache
     from wevisone_vl.prompts import build_prompt as build_engine_prompt
 except ImportError:
     import importlib.util
@@ -54,6 +54,9 @@ except ImportError:
     _prompts_mod = importlib.util.module_from_spec(_prompts_spec)
     _prompts_spec.loader.exec_module(_prompts_mod)
     build_engine_prompt = _prompts_mod.build_prompt
+
+    def release_cuda_cache() -> None:
+        return
 
 EXAMPLES_IMAGE_DIR = DEMO_DIR / "examples" / "images"
 
@@ -1326,6 +1329,7 @@ def build_demo(engine: Any) -> gr.Blocks:
             if not actual_prompt:
                 actual_prompt = build_task_prompt(task, sub, q)
 
+            error_message = None
             try:
                 with engine_lock:
                     result: InferenceResult = engine.predict(
@@ -1341,10 +1345,13 @@ def build_demo(engine: Any) -> gr.Blocks:
                         repetition_penalty=float(rep_pen),
                     )
             except Exception as exc:
+                error_message = str(exc)
+            release_cuda_cache()
+            if error_message is not None:
                 return (
                     None,
-                    f"Inference error: {exc}",
-                    f'<div class="wv-placeholder" style="color:#e11d48;"><b>Error:</b> {html.escape(str(exc))}</div>',
+                    f"Inference error: {error_message}",
+                    f'<div class="wv-placeholder" style="color:#e11d48;"><b>Error:</b> {html.escape(error_message)}</div>',
                     None,
                 )
 
