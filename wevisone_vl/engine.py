@@ -101,6 +101,17 @@ def _auto_device() -> torch.device:
     return torch.device("cpu")
 
 
+def release_cuda_cache() -> None:
+    """Return unused caching-allocator blocks to the driver.
+
+    Live weights stay allocated. This only drops the scratch space left behind
+    after a forward pass.
+    """
+    if torch is None or not torch.cuda.is_available():
+        return
+    torch.cuda.empty_cache()
+
+
 class WeVisOneVL:
     """Load the released VLM and matting decoder as one inference engine."""
 
@@ -502,9 +513,17 @@ class WeVisOneVL:
         count = min(len(boxes), int(t_seg.shape[0]))
         boxes_tensor = torch.tensor(boxes[:count], device=self.device, dtype=self.dtype)
         t_seg = t_seg[:count].to(self.device, dtype=self.dtype)
+        # Drop the full LM sequence and ViT activations before the canvas cascade.
+        del backbone_output, hidden, teacher
+        hidden_capture.hidden = None
+        visual_capture.premerge_features.clear()
+        release_cuda_cache()
+
         masks: list[np.ndarray] = []
-        for start in range(0, count, self.decoder_batch_size):
-            end = min(count, start + self.decoder_batch_size)
+        start = 0
+        while start < count:
+            chunk = self._decoder_chunk_size(count - start)
+            end = min(count, start + chunk)
             output = self.mask_decoder(
                 image=cnn_image,
                 visual_features_2d=visual_maps,
@@ -513,7 +532,25 @@ class WeVisOneVL:
                 grid_hw=grid_hw,
             )
             masks.extend(self._masks_from_logits(output["mask_logits"], image.height, image.width))
+            del output
+            release_cuda_cache()
+            start = end
         return boxes[:count], masks
+
+    def _decoder_chunk_size(self, remaining: int) -> int:
+        """How many full-canvas masks fit in the memory left on this GPU.
+
+        A batch of 16 queries builds one FP32 tensor of
+        ``16 × 192 × 1024 × 1024 × 4`` bytes, which is exactly 12 GiB.
+        """
+        requested = max(1, min(self.decoder_batch_size, remaining))
+        if torch is None or self.device.type != "cuda" or not torch.cuda.is_available():
+            return requested
+        free_bytes, _total = torch.cuda.mem_get_info(self.device)
+        # The fused 1024² map is 0.75 GiB per query; the cascade peaks higher.
+        per_query = 2 * 1024**3
+        affordable = max(1, free_bytes // per_query)
+        return max(1, min(requested, int(affordable)))
 
     def predict(
         self,
@@ -537,18 +574,21 @@ class WeVisOneVL:
             image_size=image.size,
         )
         started = time.perf_counter()
-        response = self.generate_text(image, actual_prompt, **generation_kwargs)
-        boxes: list[list[float]] = []
-        masks: list[np.ndarray] = []
-        if decode_matting and SEG_RE.search(response):
-            boxes, masks = self.decode_masks(image, actual_prompt, response)
-        return InferenceResult(
-            response=response,
-            prompt=actual_prompt,
-            boxes=boxes,
-            masks=masks,
-            latency_s=time.perf_counter() - started,
-        )
+        try:
+            response = self.generate_text(image, actual_prompt, **generation_kwargs)
+            boxes: list[list[float]] = []
+            masks: list[np.ndarray] = []
+            if decode_matting and SEG_RE.search(response):
+                boxes, masks = self.decode_masks(image, actual_prompt, response)
+            return InferenceResult(
+                response=response,
+                prompt=actual_prompt,
+                boxes=boxes,
+                masks=masks,
+                latency_s=time.perf_counter() - started,
+            )
+        finally:
+            release_cuda_cache()
 
     def predict_batch(
         self,
@@ -587,25 +627,28 @@ class WeVisOneVL:
                 raise ValueError("prompt sequence must have the same length as images")
 
         started = time.perf_counter()
-        responses = self.generate_text_batch(
-            loaded,
-            actual_prompts,
-            **generation_kwargs,
-        )
-        batch_latency = time.perf_counter() - started
-        results: list[InferenceResult] = []
-        for image, actual_prompt, response in zip(loaded, actual_prompts, responses):
-            boxes: list[list[float]] = []
-            masks: list[np.ndarray] = []
-            if decode_matting and SEG_RE.search(response):
-                boxes, masks = self.decode_masks(image, actual_prompt, response)
-            results.append(
-                InferenceResult(
-                    response=response,
-                    prompt=actual_prompt,
-                    boxes=boxes,
-                    masks=masks,
-                    latency_s=batch_latency / len(loaded),
-                )
+        try:
+            responses = self.generate_text_batch(
+                loaded,
+                actual_prompts,
+                **generation_kwargs,
             )
-        return results
+            batch_latency = time.perf_counter() - started
+            results: list[InferenceResult] = []
+            for image, actual_prompt, response in zip(loaded, actual_prompts, responses):
+                boxes: list[list[float]] = []
+                masks: list[np.ndarray] = []
+                if decode_matting and SEG_RE.search(response):
+                    boxes, masks = self.decode_masks(image, actual_prompt, response)
+                results.append(
+                    InferenceResult(
+                        response=response,
+                        prompt=actual_prompt,
+                        boxes=boxes,
+                        masks=masks,
+                        latency_s=batch_latency / len(loaded),
+                    )
+                )
+            return results
+        finally:
+            release_cuda_cache()
